@@ -1,0 +1,165 @@
+/*
+ * SPDX-FileCopyrightText: Copyright © 2026 WebGoat authors
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+package org.owasp.webgoat.container.users;
+
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrl;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+import jakarta.servlet.http.Cookie;
+import java.util.List;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.owasp.webgoat.container.WebSecurityConfig;
+import org.owasp.webgoat.container.i18n.PluginMessages;
+import org.owasp.webgoat.container.session.Course;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Import;
+import org.springframework.security.oauth2.client.registration.ClientRegistrationRepository;
+import org.springframework.security.test.context.support.WithMockUser;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.junit.jupiter.web.SpringJUnitWebConfig;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.web.context.WebApplicationContext;
+import org.springframework.web.servlet.config.annotation.EnableWebMvc;
+
+/**
+ * Negative security tests for {@code GET /service/admin/users/{username}}.
+ *
+ * <p>Unlike {@link AdminControllerTest} (standalone MockMvc, no filters), this test loads the real
+ * {@link WebSecurityConfig} filter chain so authentication and authorization are exercised. Each
+ * test verifies that the endpoint rejects what it must reject:
+ *
+ * <ul>
+ *   <li>Authorization: a regular user cannot read another user's progress (403).
+ *   <li>Authentication: a request without a valid session is rejected (401 / redirect to login).
+ *   <li>Input validation: malformed usernames are rejected (400) before reaching the service.
+ *   <li>Error handling: an internal error does not leak exception details to the client (500).
+ * </ul>
+ */
+@SpringJUnitWebConfig(AdminControllerSecurityTest.TestConfig.class)
+class AdminControllerSecurityTest {
+
+  private static final String USER_DETAIL = "/service/admin/users/{username}";
+
+  // No @Configuration on purpose: WebGoat's @ComponentScan would pick it up in other tests and
+  // register a second Spring MVC configuration. @SpringJUnitWebConfig still processes it.
+  @EnableWebMvc
+  @Import({WebSecurityConfig.class, AdminController.class, AdminExceptionHandler.class})
+  static class TestConfig {}
+
+  @Autowired private WebApplicationContext wac;
+
+  @MockitoBean private UserService userService;
+  @MockitoBean private UserProgressRepository userProgressRepository;
+  @MockitoBean private Course course;
+  @MockitoBean private PluginMessages pluginMessages;
+  @MockitoBean private ClientRegistrationRepository clientRegistrationRepository;
+
+  private MockMvc mockMvc;
+
+  @BeforeEach
+  void setUp() {
+    mockMvc = MockMvcBuilders.webAppContextSetup(wac).apply(springSecurity()).build();
+  }
+
+  /** Sanity check: the admin can use the endpoint, so the negative tests are meaningful. */
+  @Test
+  @WithMockUser(username = "webgoat-admin", authorities = WebGoatUser.ROLE_ADMIN)
+  void adminCanReadUserDetail() throws Exception {
+    when(userService.getAllUsers())
+        .thenReturn(List.of(new WebGoatUser("testuser", "password", WebGoatUser.ROLE_USER)));
+    when(course.getLessons()).thenReturn(List.of());
+
+    mockMvc
+        .perform(get(USER_DETAIL, "testuser"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.username", is("testuser")));
+  }
+
+  // ── Authorization ──────────────────────────────────────────────────────────
+
+  @Test
+  @WithMockUser(username = "regular-user", authorities = WebGoatUser.ROLE_USER)
+  void regularUserCannotReadAnotherUsersProgress() throws Exception {
+    mockMvc.perform(get(USER_DETAIL, "webgoat-admin")).andExpect(status().isForbidden());
+
+    verifyNoInteractions(userService, userProgressRepository);
+  }
+
+  // ── Authentication ─────────────────────────────────────────────────────────
+
+  @Test
+  void requestWithoutValidSessionIsRejected() throws Exception {
+    // Ajax call without session: 401
+    mockMvc
+        .perform(get(USER_DETAIL, "testuser").header("X-Requested-With", "XMLHttpRequest"))
+        .andExpect(status().isUnauthorized());
+
+    // Forged session cookie: still 401
+    mockMvc
+        .perform(
+            get(USER_DETAIL, "testuser")
+                .header("X-Requested-With", "XMLHttpRequest")
+                .cookie(new Cookie("JSESSIONID", "forged-session-id")))
+        .andExpect(status().isUnauthorized());
+
+    // Browser navigation without session: redirected to the login page
+    mockMvc
+        .perform(get(USER_DETAIL, "testuser"))
+        .andExpect(status().isFound())
+        .andExpect(redirectedUrl("/login"));
+
+    verifyNoInteractions(userService, userProgressRepository);
+  }
+
+  // ── Input validation ───────────────────────────────────────────────────────
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "' OR '1'='1",
+        "<img src=x onerror=alert(1)>",
+        "ab",
+        "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrst",
+        "TESTUSER"
+      })
+  @WithMockUser(username = "webgoat-admin", authorities = WebGoatUser.ROLE_ADMIN)
+  void malformedUsernameIsRejected(String username) throws Exception {
+    mockMvc.perform(get(USER_DETAIL, username)).andExpect(status().isBadRequest());
+
+    verifyNoInteractions(userService, userProgressRepository);
+  }
+
+  // ── Error handling ─────────────────────────────────────────────────────────
+
+  @Test
+  @WithMockUser(username = "webgoat-admin", authorities = WebGoatUser.ROLE_ADMIN)
+  void internalErrorDoesNotLeakDetails() throws Exception {
+    when(userService.getAllUsers())
+        .thenThrow(
+            new IllegalStateException(
+                "Connection refused: jdbc:hsqldb:hsql://db-internal:9001/webgoat"));
+
+    mockMvc
+        .perform(get(USER_DETAIL, "testuser"))
+        .andExpect(status().isInternalServerError())
+        .andExpect(jsonPath("$.error", is("Internal server error")))
+        .andExpect(content().string(not(containsString("IllegalStateException"))))
+        .andExpect(content().string(not(containsString("jdbc:hsqldb"))))
+        .andExpect(content().string(not(containsString("at org.owasp"))));
+  }
+}
